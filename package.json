@@ -1,0 +1,34 @@
+{
+  "name": "lquid8-network-manager",
+  "version": "1.0.0",
+  "description": "LQUID8 Network Manager — Open-source Pi-hole DNS ad-blocker + LAN Orangutan network device discovery, per-device query/block inspector, and GitHub blocklist manager for Docker & Portainer.",
+  "main": "server/index.js",
+  "bin": {
+    "lquid8": "bin/lquid8-cli.js"
+  },
+  "scripts": {
+    "start": "node --no-warnings server/index.js",
+    "test": "node --no-warnings --test tests/suite.test.js"
+  },
+  "keywords": [
+    "dns",
+    "adblock",
+    "pihole",
+    "lan-scanner",
+    "network-manager",
+    "docker",
+    "portainer",
+    "blocklist"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "bcryptjs": "^2.4.3",
+    "cookie-parser": "^1.4.7",
+    "dns-packet": "^5.6.1",
+    "express": "^4.21.2",
+    "jsonwebtoken": "^9.0.3"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

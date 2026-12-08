@@ -1,0 +1,8 @@
+{
+  "name": "LQUID8 Network Manager",
+  "short_name": "LQUID8 NetMgr",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b111b",
+  "theme_color": "#0ea5e9"
+}

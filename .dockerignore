@@ -1,0 +1,11 @@
+node_modules
+.git
+.gitignore
+tests
+data
+config
+*.db
+*.db-wal
+*.db-shm
+npm-debug.log*
+.DS_Store
