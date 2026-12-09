@@ -51,6 +51,8 @@ services:
     volumes:
       - lquid8_netmgr_config:/config
       - lquid8_netmgr_data:/data
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /var/run/tailscale/tailscaled.sock:/var/run/tailscale/tailscaled.sock:ro
 
 volumes:
   lquid8_netmgr_config:

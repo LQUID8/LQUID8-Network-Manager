@@ -3,6 +3,7 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const net = require('node:net');
+const http = require('node:http');
 const dns = require('node:dns');
 const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
@@ -709,43 +710,137 @@ function listEnrichedDevices() {
   });
 }
 
+function queryTailscaleSocket(socketPath = '/var/run/tailscale/tailscaled.sock') {
+  return new Promise((resolve, reject) => {
+    if (!fs.existsSync(socketPath)) {
+      const err = new Error('Tailscale socket not found');
+      err.code = 'ENOENT';
+      reject(err);
+      return;
+    }
+    const req = http.request(
+      {
+        socketPath,
+        path: '/localapi/v0/status',
+        method: 'GET',
+        headers: { Host: 'local-tailscaled.sock' },
+        timeout: 3500
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (chunk) => chunks.push(chunk));
+        res.on('end', () => {
+          const body = Buffer.concat(chunks).toString('utf8');
+          if (res.statusCode && res.statusCode >= 400) {
+            const err = new Error(`Tailscale LocalAPI HTTP ${res.statusCode}`);
+            err.statusCode = res.statusCode;
+            reject(err);
+            return;
+          }
+          try {
+            resolve(JSON.parse(body));
+          } catch (parseErr) {
+            reject(parseErr);
+          }
+        });
+      }
+    );
+    req.on('timeout', () => {
+      req.destroy(new Error('Tailscale LocalAPI timeout'));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+function mapTailscaleNode(node, isSelf = false) {
+  const ips = Array.isArray(node?.TailscaleIPs) ? node.TailscaleIPs : [];
+  const ipv4 = ips.find((i) => !i.includes(':')) || ips[0] || '';
+  const ipv6 = ips.find((i) => i.includes(':')) || '';
+  const curAddr = String(node?.CurAddr || '').trim();
+  const relay = String(node?.Relay || '').trim();
+  const online = Boolean(node?.Online);
+  const active = Boolean(node?.Active);
+  let connection = 'Offline';
+  if (online) {
+    if (curAddr) connection = `Direct (${curAddr})`;
+    else if (relay) connection = `DERP (${relay.toUpperCase()})`;
+    else if (isSelf) connection = relay ? `Local (${relay.toUpperCase()})` : 'Local';
+    else connection = 'Idle';
+  }
+  const rxBytes = Number(node?.RxBytes || 0);
+  const txBytes = Number(node?.TxBytes || 0);
+  return {
+    id: node?.ID || '',
+    hostname: node?.HostName || '',
+    dns_name: (node?.DNSName || '').replace(/\.$/, ''),
+    ip: ipv4,
+    ipv6,
+    os: node?.OS || '',
+    online,
+    active,
+    connection,
+    relay: relay ? relay.toUpperCase() : '',
+    cur_addr: curAddr,
+    rx_mb: Math.round((rxBytes / (1024 * 1024)) * 100) / 100,
+    tx_mb: Math.round((txBytes / (1024 * 1024)) * 100) / 100,
+    last_seen: node?.LastSeen || null,
+    exit_node: Boolean(node?.ExitNode),
+    exit_node_option: Boolean(node?.ExitNodeOption),
+    is_self: isSelf
+  };
+}
+
 async function getTailscaleStatus() {
   try {
-    const { stdout } = await execFileAsync('tailscale', ['status', '--json'], { timeout: 4000 });
-    const data = JSON.parse(stdout);
-    const self = data.Self || {};
+    let data;
+    let source = 'socket';
+    try {
+      data = await queryTailscaleSocket('/var/run/tailscale/tailscaled.sock');
+    } catch {
+      source = 'cli';
+      const { stdout } = await execFileAsync('tailscale', ['status', '--json'], { timeout: 4000 });
+      data = JSON.parse(stdout);
+    }
+    const self = data.Self ? mapTailscaleNode(data.Self, true) : null;
     const peersObj = data.Peer || {};
-    const peers = Object.values(peersObj).map((p) => ({
-      hostname: p.HostName || '',
-      dns_name: (p.DNSName || '').replace(/\.$/, ''),
-      ip: Array.isArray(p.TailscaleIPs) ? (p.TailscaleIPs.find((i) => !i.includes(':')) || p.TailscaleIPs[0] || '') : '',
-      ipv6: Array.isArray(p.TailscaleIPs) ? (p.TailscaleIPs.find((i) => i.includes(':')) || '') : '',
-      os: p.OS || '',
-      online: Boolean(p.Online),
-      exit_node: Boolean(p.ExitNode)
-    }));
+    const peers = Object.values(peersObj)
+      .map((p) => mapTailscaleNode(p, false))
+      .sort((a, b) => Number(b.online) - Number(a.online) || a.hostname.localeCompare(b.hostname));
+
+    const onlinePeers = peers.filter((p) => p.online).length;
 
     return {
       installed: true,
       running: true,
+      source,
       connected: data.BackendState === 'Running',
       backend_state: data.BackendState || 'Unknown',
+      version: data.Version || '',
       tailnet_name: data.CurrentTailnet?.Name || '',
-      self_ip: Array.isArray(self.TailscaleIPs) ? self.TailscaleIPs[0] || '' : '',
-      self_hostname: self.HostName || '',
+      magic_dns_suffix: data.MagicDNSSuffix || '',
+      self_ip: self?.ip || '',
+      self_hostname: self?.hostname || '',
+      self,
       peer_count: peers.length,
+      online_peers: onlinePeers,
       peers
     };
   } catch (err) {
     return {
       installed: err.code !== 'ENOENT',
       running: false,
+      source: 'none',
       connected: false,
       backend_state: err.code === 'ENOENT' ? 'NotInstalled' : 'NotRunning',
+      version: '',
       tailnet_name: '',
+      magic_dns_suffix: '',
       self_ip: '',
       self_hostname: '',
+      self: null,
       peer_count: 0,
+      online_peers: 0,
       peers: []
     };
   }

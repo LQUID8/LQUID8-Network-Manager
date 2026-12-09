@@ -755,6 +755,7 @@ window.LQ = window.LQ || {};
     const btnBlk = document.getElementById('btn-blk-menu');
     const pillInner = document.getElementById('top-blk-pill-inner');
     const lanPill = document.getElementById('top-lan-pill');
+    const hostPill = document.getElementById('top-host-pill');
     const navLanBadge = document.getElementById('nav-lan-badge');
     const navAlertBadge = document.getElementById('nav-alert-badge');
     const navGravBadge = document.getElementById('nav-grav-badge');
@@ -772,6 +773,14 @@ window.LQ = window.LQ || {};
     }
     if (lanPill) {
       lanPill.innerHTML = `<span class="dot dot-green"></span> ${LQ.fmtNum(s.lan?.online_devices || 0)}/${LQ.fmtNum(s.lan?.total_devices || 0)} Online`;
+    }
+    if (hostPill && s.host) {
+      const h = s.host;
+      const warn = h.diskPct >= 85 || h.cpuPct >= 90 || h.ramPct >= 90 || (h.tempC !== null && h.tempC >= 85);
+      const crit = h.diskPct >= 95;
+      hostPill.className = crit ? 'pill pill-red' : (warn ? 'pill pill-amber' : 'pill');
+      const tempPart = h.tempC !== null && h.tempC !== undefined ? ` &bull; ${h.tempC}&deg;C` : '';
+      hostPill.innerHTML = `CPU ${h.cpuPct}% &bull; RAM ${h.ramPct}% &bull; Disk ${h.diskPct}%${tempPart} &bull; &darr;${h.rxMbps} &uarr;${h.txMbps}M`;
     }
     if (navLanBadge) navLanBadge.textContent = String(s.lan?.online_devices || 0);
     const alerts = (s.lan?.unexpected_online || 0) + (s.lan?.missing_expected || 0);
@@ -792,6 +801,7 @@ window.LQ = window.LQ || {};
     LQ.state.pauseDropdownOpen = false;
     LQ.state.themeDropdownOpen = false;
     LQ.state.notifDropdownOpen = false;
+    LQ.state.settingsDropdownOpen = false;
     LQ.closeModal();
     window.location.hash = '#' + route;
     LQ.renderApp();
@@ -803,7 +813,7 @@ window.LQ = window.LQ || {};
       label: 'Network & Monitoring',
       items: [
         { id: 'topology', label: 'Network Topology', icon: 'network' },
-        { id: 'uptime', label: 'Latency & Uptime', icon: 'dashboard' },
+        { id: 'uptime', label: 'Service & Network Health', icon: 'dashboard' },
         { id: 'speedtest', label: 'Speedtest.net', icon: 'gravity' },
         { id: 'taillog', label: 'Live Tail Log', icon: 'tail' }
       ]
@@ -840,17 +850,6 @@ window.LQ = window.LQ || {};
         { id: 'snmp-ddns', label: 'SNMP & DDNS', icon: 'network' },
         { id: 'diagnostics', label: 'Diagnostics', icon: 'diag' },
         { id: 'interfaces', label: 'Host Interfaces', icon: 'network' }
-      ]
-    },
-    {
-      id: 'settings',
-      label: 'Settings & Backup',
-      items: [
-        { id: 'settings-dns', label: 'DNS Settings', icon: 'settings' },
-        { id: 'settings-lan', label: 'LAN & Webhooks', icon: 'lan' },
-        { id: 'settings-privacy', label: 'Privacy & System', icon: 'diag' },
-        { id: 'settings-api', label: 'Remote Access & Users', icon: 'clients' },
-        { id: 'teleporter', label: 'Teleporter Backup', icon: 'backup' }
       ]
     }
   ];
@@ -939,24 +938,7 @@ window.LQ = window.LQ || {};
               </div>
             </div>
             <button class="pill pill-blue" id="top-lan-pill" type="button" style="cursor:pointer;">LAN Devices</button>
-            <button class="btn btn-sm btn-primary admin-only" id="top-scan-btn" type="button">Scan LAN</button>
-            <div class="dropdown-wrap">
-              <button class="btn btn-sm" id="btn-theme-menu" type="button" title="Switch UI Theme">
-                <span class="theme-swatch" style="background:${curTheme.swatch};"></span>
-                <span>${LQ.esc(curTheme.label)}</span>
-                <span style="opacity:0.7;font-size:10px;">&#9662;</span>
-              </button>
-              <div class="dropdown-menu ${LQ.state.themeDropdownOpen ? '' : 'hidden'}" id="theme-dropdown" style="min-width:215px;">
-                ${LQ.THEMES.map((t) => `
-                  <button class="dropdown-item" data-theme-pick="${t.id}" type="button">
-                    <span class="theme-option-left">
-                      <span class="theme-swatch" style="background:${t.swatch};"></span>
-                      <span>${LQ.esc(t.label)}</span>
-                    </span>
-                    <span>${t.id === curTheme.id ? '&#10003;' : ''}</span>
-                  </button>`).join('')}
-              </div>
-            </div>
+            <button class="pill" id="top-host-pill" type="button" style="cursor:pointer;" title="Server CPU, RAM, Disk, Temp & Throughput">Server: --</button>
             <div class="dropdown-wrap">
               <button class="btn btn-sm notif-btn" id="btn-notif-menu" type="button" title="Live Notifications">
                 ${LQ.icon('bell')}
@@ -975,6 +957,29 @@ window.LQ = window.LQ || {};
                   <span class="small-text muted">Synced with Android App</span>
                   <button class="btn btn-xs" id="notif-test-btn" type="button">Send Test</button>
                 </div>
+              </div>
+            </div>
+            <div class="dropdown-wrap">
+              <button class="btn btn-sm notif-btn" id="btn-settings-menu" type="button" title="Settings, Backup & Themes">
+                ${LQ.icon('settings')}
+              </button>
+              <div class="dropdown-menu ${LQ.state.settingsDropdownOpen ? '' : 'hidden'}" id="settings-dropdown" style="min-width:240px;">
+                <div class="small-text muted" style="padding:4px 10px;font-weight:700;text-transform:uppercase;font-size:10.5px;">Settings &amp; Backup</div>
+                <button class="dropdown-item" data-nav="settings-dns" type="button">DNS Settings</button>
+                <button class="dropdown-item" data-nav="settings-lan" type="button">LAN &amp; Webhooks</button>
+                <button class="dropdown-item" data-nav="settings-privacy" type="button">Privacy, Theme &amp; System</button>
+                <button class="dropdown-item" data-nav="settings-api" type="button">Remote Access &amp; Users</button>
+                <button class="dropdown-item" data-nav="teleporter" type="button">Teleporter Backup</button>
+                <hr style="border-color:var(--border);margin:6px 0;">
+                <div class="small-text muted" style="padding:4px 10px;font-weight:700;text-transform:uppercase;font-size:10.5px;">Theme (${LQ.esc(curTheme.label)})</div>
+                ${LQ.THEMES.map((t) => `
+                  <button class="dropdown-item" data-theme-pick="${t.id}" type="button">
+                    <span class="theme-option-left">
+                      <span class="theme-swatch" style="background:${t.swatch};"></span>
+                      <span>${LQ.esc(t.label)}</span>
+                    </span>
+                    <span>${t.id === curTheme.id ? '&#10003;' : ''}</span>
+                  </button>`).join('')}
               </div>
             </div>
             <button class="btn btn-sm btn-ghost" id="top-logout-btn" type="button">Logout</button>
@@ -1046,17 +1051,30 @@ window.LQ = window.LQ || {};
 
     document.getElementById('brand-home').onclick = () => LQ.navigate('dashboard');
     document.getElementById('top-lan-pill').onclick = () => LQ.navigate('lan-devices');
+    const topHostBtn = document.getElementById('top-host-pill');
+    if (topHostBtn) {
+      topHostBtn.onclick = () => {
+        LQ.state.uptimeTab = 'host';
+        LQ.navigate('uptime');
+      };
+    }
 
-    document.getElementById('btn-theme-menu').onclick = (e) => {
+    document.getElementById('btn-settings-menu').onclick = (e) => {
       e.stopPropagation();
       LQ.state.pauseDropdownOpen = false;
+      LQ.state.notifDropdownOpen = false;
       const blkDd = document.getElementById('blk-dropdown');
+      const ntDd = document.getElementById('notif-dropdown');
       if (blkDd) blkDd.classList.add('hidden');
-      LQ.state.themeDropdownOpen = !LQ.state.themeDropdownOpen;
-      document.getElementById('theme-dropdown').classList.toggle('hidden', !LQ.state.themeDropdownOpen);
+      if (ntDd) ntDd.classList.add('hidden');
+      LQ.state.settingsDropdownOpen = !LQ.state.settingsDropdownOpen;
+      document.getElementById('settings-dropdown').classList.toggle('hidden', !LQ.state.settingsDropdownOpen);
     };
     document.querySelectorAll('[data-theme-pick]').forEach((btn) => {
-      btn.onclick = () => LQ.setTheme(btn.dataset.themePick);
+      btn.onclick = () => {
+        LQ.state.settingsDropdownOpen = false;
+        LQ.setTheme(btn.dataset.themePick);
+      };
     });
 
     const mmBtn = document.getElementById('mobile-menu-toggle');
@@ -1069,9 +1087,12 @@ window.LQ = window.LQ || {};
 
     document.getElementById('btn-blk-menu').onclick = (e) => {
       e.stopPropagation();
-      LQ.state.themeDropdownOpen = false;
-      const thDd = document.getElementById('theme-dropdown');
-      if (thDd) thDd.classList.add('hidden');
+      LQ.state.settingsDropdownOpen = false;
+      LQ.state.notifDropdownOpen = false;
+      const stDd = document.getElementById('settings-dropdown');
+      const ntDd = document.getElementById('notif-dropdown');
+      if (stDd) stDd.classList.add('hidden');
+      if (ntDd) ntDd.classList.add('hidden');
       LQ.state.pauseDropdownOpen = !LQ.state.pauseDropdownOpen;
       document.getElementById('blk-dropdown').classList.toggle('hidden', !LQ.state.pauseDropdownOpen);
     };
@@ -1096,22 +1117,14 @@ window.LQ = window.LQ || {};
       };
     });
 
-    document.getElementById('top-scan-btn').onclick = async () => {
-      try {
-        await LQ.api('POST', '/api/lan/scan', {});
-        LQ.toast('LAN scan started...', 'info');
-        if (LQ.state.route !== 'lan-devices') LQ.navigate('lan-devices');
-      } catch (err) { LQ.toast(err.message, 'error'); }
-    };
-
     document.getElementById('btn-notif-menu').onclick = (e) => {
       e.stopPropagation();
       LQ.state.pauseDropdownOpen = false;
-      LQ.state.themeDropdownOpen = false;
+      LQ.state.settingsDropdownOpen = false;
       const blkDd = document.getElementById('blk-dropdown');
-      const thDd = document.getElementById('theme-dropdown');
+      const stDd = document.getElementById('settings-dropdown');
       if (blkDd) blkDd.classList.add('hidden');
-      if (thDd) thDd.classList.add('hidden');
+      if (stDd) stDd.classList.add('hidden');
       LQ.state.notifDropdownOpen = !LQ.state.notifDropdownOpen;
       document.getElementById('notif-dropdown').classList.toggle('hidden', !LQ.state.notifDropdownOpen);
       if (LQ.state.notifDropdownOpen) LQ.refreshNotifications();

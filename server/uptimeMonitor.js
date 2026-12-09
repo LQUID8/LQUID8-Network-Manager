@@ -1,12 +1,14 @@
 'use strict';
 
 const EventEmitter = require('node:events');
+const net = require('node:net');
 const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 const db = require('./db');
 const networkTools = require('./networkTools');
 const webhooks = require('./webhooks');
 const notificationHub = require('./notificationHub');
+const wanMonitor = require('./wanMonitor');
 
 const execFileAsync = promisify(execFile);
 
@@ -51,6 +53,39 @@ async function pingHost(host) {
   }
 }
 
+function tcpPingHost(host, port, timeoutMs = 2500) {
+  return new Promise((resolve) => {
+    const cleanHost = String(host || '').trim();
+    const portNum = Number(port);
+    if (!cleanHost || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      return resolve({ alive: false, rtt_ms: null, packet_loss: 100 });
+    }
+    const start = process.hrtime.bigint();
+    const sock = net.createConnection({ host: cleanHost, port: portNum });
+    let finished = false;
+    const done = (res) => {
+      if (finished) return;
+      finished = true;
+      try { sock.destroy(); } catch { /* ignore */ }
+      resolve(res);
+    };
+    sock.setTimeout(timeoutMs);
+    sock.on('connect', () => {
+      const ms = Number(process.hrtime.bigint() - start) / 1e6;
+      done({ alive: true, rtt_ms: Number(ms.toFixed(2)), packet_loss: 0 });
+    });
+    sock.on('timeout', () => done({ alive: false, rtt_ms: null, packet_loss: 100 }));
+    sock.on('error', () => done({ alive: false, rtt_ms: null, packet_loss: 100 }));
+  });
+}
+
+async function probeTarget(target) {
+  if (target?.probe_type === 'tcp' && target?.port) {
+    return tcpPingHost(target.host, target.port);
+  }
+  return pingHost(target?.host);
+}
+
 function seedDefaultTargets() {
   const existing = db.listUptimeTargets();
   if (existing.length > 0) return;
@@ -76,28 +111,33 @@ async function probeAllTargets() {
     const targets = db.listUptimeTargets().filter((t) => t.enabled);
     const probeResults = await Promise.all(targets.map(async (target) => ({
       target,
-      res: await pingHost(target.host)
+      res: await probeTarget(target)
     })));
 
     for (const { target, res } of probeResults) {
       const prevAlive = target.last_alive;
       db.recordUptimeSample(target.id, res);
-      results.push({ id: target.id, name: target.name, host: target.host, ...res });
+      results.push({ id: target.id, name: target.name, host: target.host, probe_type: target.probe_type, port: target.port, ...res });
+
+      if (target.kind === 'wan' && target.probe_type !== 'tcp') {
+        await wanMonitor.handleWanProbeResult({ host: target.host, alive: res.alive });
+      }
 
       // Notify on Up <-> Down transition via diagnostics + webhooks
       if (prevAlive !== null && prevAlive !== res.alive) {
         const eventName = res.alive ? 'device.unexpected' : 'device.missing';
+        const endpointLabel = target.probe_type === 'tcp' && target.port ? `${target.host}:${target.port} (TCP)` : target.host;
         notificationHub.emitNotification({
           event_type: 'uptime_alert',
           severity: res.alive ? 'info' : 'error',
           title: `${target.name} is ${res.alive ? 'UP' : 'DOWN'}`,
-          message: `${target.name} (${target.host}) is now ${res.alive ? `UP (${res.rtt_ms}ms)` : 'DOWN (100% packet loss)'}.`,
-          meta: { host: target.host, alive: res.alive, rtt_ms: res.rtt_ms }
+          message: `${target.name} (${endpointLabel}) is now ${res.alive ? `UP (${res.rtt_ms}ms)` : 'DOWN (unreachable)'}.`,
+          meta: { host: target.host, port: target.port || null, probe_type: target.probe_type, alive: res.alive, rtt_ms: res.rtt_ms }
         });
         db.addDiagnostic(
           res.alive ? 'INFO' : 'WARNING',
           'UPTIME',
-          `Target ${target.name} (${target.host}) is now ${res.alive ? `UP (${res.rtt_ms}ms)` : 'DOWN (100% loss)'}`
+          `Target ${target.name} (${endpointLabel}) is now ${res.alive ? `UP (${res.rtt_ms}ms)` : 'DOWN (100% loss)'}`
         );
         await webhooks.deliverChanges([{
           event: eventName,
@@ -187,6 +227,8 @@ function removeLiveWatcher(listener) {
 module.exports = {
   parsePingOutput,
   pingHost,
+  tcpPingHost,
+  probeTarget,
   seedDefaultTargets,
   probeAllTargets,
   startUptimeMonitor,

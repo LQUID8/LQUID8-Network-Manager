@@ -20,7 +20,11 @@
     { id: 'types_upstreams', title: 'Query Types & Upstreams', desc: 'Breakdown of DNS record types and upstream resolvers', defaultOn: true },
     { id: 'top_lists', title: 'Top Permitted, Blocked & Clients', desc: 'Top queried domains with 1-click Block/Allow and top LAN clients', defaultOn: true },
     { id: 'live_dns_feed', title: 'Live DNS Query Feed', desc: 'Real-time SSE stream of incoming DNS queries', defaultOn: true },
-    { id: 'uptime_monitor', title: 'Latency & Uptime Monitor', desc: 'Live ping RTT, 24h uptime %, packet loss & sparklines', defaultOn: true },
+    { id: 'uptime_monitor', title: 'Service & Network Health (Uptime & TCP)', desc: 'Live ping/TCP RTT, 24h uptime %, packet loss & sparklines', defaultOn: true },
+    { id: 'host_live_graphs', title: 'Linux Server Live Graphs (CPU, RAM, Disk, Net)', desc: 'Real-time server CPU %, RAM %, Disk usage, Temp & Rx/Tx Mbps', defaultOn: false },
+    { id: 'docker_health', title: 'Docker Container Health', desc: 'Live Docker container status, CPU % & RAM usage', defaultOn: false },
+    { id: 'dns_benchmark', title: 'DNS Resolver Benchmark', desc: 'Live latency comparison across Unbound, Cloudflare, Google & Quad9', defaultOn: false },
+    { id: 'tailscale_mesh', title: 'Tailscale Mesh Status', desc: 'Live online/offline status, IPv4, Direct/DERP path & traffic for tailnet devices', defaultOn: false },
     { id: 'speedtest_graph', title: 'Speedtest.net Bandwidth Graph', desc: 'Download/Upload Mbps history chart and latest speed results', defaultOn: false },
     { id: 'ssl_monitor', title: 'HTTP / SSL Certificate Monitor', desc: 'Website availability, response latency & TLS cert expiry', defaultOn: false },
     { id: 'snmp_monitor', title: 'SNMP Interface Bandwidth', desc: 'Switch/Router/NAS Rx & Tx Mbps interface throughput', defaultOn: false },
@@ -75,7 +79,7 @@
 
     const fetchAll = async () => {
       const active = enabledSet();
-      const [summary, overtime, top, types, upstreams, uptime, speedtest, httpMon, snmp, threats] = await Promise.all([
+      const [summary, overtime, top, types, upstreams, uptime, speedtest, httpMon, snmp, threats, dockerMon, dnsBench, hostMon, tailscaleMon] = await Promise.all([
         LQ.api('GET', '/api/stats/summary?hours=24'),
         active.has('overtime_chart') ? LQ.api('GET', '/api/stats/overtime?hours=24&bucket=10') : Promise.resolve(null),
         active.has('top_lists') ? LQ.api('GET', '/api/stats/top?hours=24&limit=10') : Promise.resolve(null),
@@ -85,9 +89,13 @@
         active.has('speedtest_graph') ? LQ.api('GET', '/api/speedtest').catch(() => null) : Promise.resolve(null),
         active.has('ssl_monitor') ? LQ.api('GET', '/api/monitors/http').catch(() => null) : Promise.resolve(null),
         active.has('snmp_monitor') ? LQ.api('GET', '/api/snmp').catch(() => null) : Promise.resolve(null),
-        active.has('threat_monitor') ? LQ.api('GET', '/api/security/observed?limit=8').catch(() => null) : Promise.resolve(null)
+        active.has('threat_monitor') ? LQ.api('GET', '/api/security/observed?limit=8').catch(() => null) : Promise.resolve(null),
+        active.has('docker_health') ? LQ.api('GET', '/api/monitor/docker?stats=true').catch(() => null) : Promise.resolve(null),
+        active.has('dns_benchmark') ? LQ.api('GET', '/api/monitor/dns-benchmark').catch(() => null) : Promise.resolve(null),
+        active.has('host_live_graphs') ? LQ.api('GET', '/api/monitor/host').catch(() => null) : Promise.resolve(null),
+        active.has('tailscale_mesh') ? LQ.api('GET', '/api/lan/tailscale').catch(() => null) : Promise.resolve(null)
       ]);
-      return { summary, overtime, top, types, upstreams, uptime, speedtest, httpMon, snmp, threats };
+      return { summary, overtime, top, types, upstreams, uptime, speedtest, httpMon, snmp, threats, dockerMon, dnsBench, hostMon, tailscaleMon };
     };
 
     const initial = await fetchAll();
@@ -205,13 +213,85 @@
             return widgetShell(w.id, `
               <div class="card">
                 <div class="card-header">
-                  <h3 class="card-title">Latency &amp; Uptime Monitor (Live)</h3>
+                  <h3 class="card-title">Service &amp; Network Health (Live)</h3>
                   <div class="dash-widget-tools">
-                    <button class="btn btn-xs" id="dash-open-uptime" type="button">Open Uptime</button>
+                    <button class="btn btn-xs" id="dash-open-uptime" type="button">Open Health Monitor</button>
                     ${removeBtnHtml(w.id)}
                   </div>
                 </div>
                 <div class="grid-2" id="dash-uptime-grid" style="margin-bottom:0;"></div>
+              </div>`);
+          case 'host_live_graphs':
+            return widgetShell(w.id, `
+              <div class="card">
+                <div class="card-header">
+                  <div>
+                    <h3 class="card-title">Linux Server Live Graphs</h3>
+                    <div class="small-text muted" id="dash-host-meta">Collecting telemetry...</div>
+                  </div>
+                  <div class="dash-widget-tools">
+                    <button class="btn btn-xs" id="dash-open-host" type="button">Open Server Health</button>
+                    ${removeBtnHtml(w.id)}
+                  </div>
+                </div>
+                <div class="grid-2" style="margin-bottom:0;">
+                  <div class="chart-box"><canvas id="dash-host-cpu"></canvas></div>
+                  <div class="chart-box"><canvas id="dash-host-net"></canvas></div>
+                </div>
+              </div>`);
+          case 'docker_health':
+            return widgetShell(w.id, `
+              <div class="card">
+                <div class="card-header">
+                  <h3 class="card-title">Docker Container Health</h3>
+                  <div class="dash-widget-tools">
+                    <button class="btn btn-xs" id="dash-open-docker" type="button">Open Health Monitor</button>
+                    ${removeBtnHtml(w.id)}
+                  </div>
+                </div>
+                <div class="table-wrap">
+                  <table>
+                    <thead><tr><th>Container</th><th>State</th><th>CPU</th><th>RAM</th></tr></thead>
+                    <tbody id="dash-docker-body"></tbody>
+                  </table>
+                </div>
+              </div>`);
+          case 'dns_benchmark':
+            return widgetShell(w.id, `
+              <div class="card">
+                <div class="card-header">
+                  <h3 class="card-title">DNS Resolver Latency Benchmark</h3>
+                  <div class="dash-widget-tools">
+                    <button class="btn btn-xs" id="dash-open-dnsb" type="button">Open Benchmark</button>
+                    ${removeBtnHtml(w.id)}
+                  </div>
+                </div>
+                <div class="table-wrap">
+                  <table>
+                    <thead><tr><th>Resolver</th><th>Status</th><th>Live RTT</th><th>Avg</th></tr></thead>
+                    <tbody id="dash-dnsb-body"></tbody>
+                  </table>
+                </div>
+              </div>`);
+          case 'tailscale_mesh':
+            return widgetShell(w.id, `
+              <div class="card">
+                <div class="card-header">
+                  <div>
+                    <h3 class="card-title">Tailscale Mesh Status</h3>
+                    <div class="small-text muted" id="dash-ts-meta">Loading tailnet...</div>
+                  </div>
+                  <div class="dash-widget-tools">
+                    <button class="btn btn-xs" id="dash-open-ts" type="button">Open Mesh Monitor</button>
+                    ${removeBtnHtml(w.id)}
+                  </div>
+                </div>
+                <div class="table-wrap">
+                  <table>
+                    <thead><tr><th>Device</th><th>Status</th><th>Tailscale IP</th><th>Connection</th></tr></thead>
+                    <tbody id="dash-ts-body"></tbody>
+                  </table>
+                </div>
               </div>`);
           case 'speedtest_graph':
             return widgetShell(w.id, `
@@ -413,10 +493,12 @@
             ? '<span class="pill">Pending</span>'
             : (t.last_alive ? `<span class="pill pill-green">UP &bull; ${t.last_rtt_ms ?? '-'} ms</span>` : '<span class="pill pill-red">DOWN</span>');
           const spark = typeof LQ.buildSparklineSvg === 'function' ? LQ.buildSparklineSvg(t.history?.samples) : '';
+          const isTcp = t.probe_type === 'tcp' && t.port;
+          const addr = isTcp ? `${t.host}:${t.port}` : t.host;
           return `
             <div class="card stack-sm" style="margin-bottom:0;background:var(--surface-2);">
               <div class="card-header" style="margin-bottom:4px;">
-                <div><strong>${LQ.esc(t.name)}</strong> <span class="mono small-text muted">${LQ.esc(t.host)}</span></div>
+                <div><strong>${LQ.esc(t.name)}</strong> ${isTcp ? `<span class="pill pill-purple">TCP :${t.port}</span>` : ''} <span class="mono small-text muted">${LQ.esc(addr)}</span></div>
                 ${stPill}
               </div>
               <div>${spark}</div>
@@ -478,6 +560,65 @@
             <td><span class="pill ${r.suspicious ? 'pill-red' : 'pill-blue'}">${r.suspicious ? 'Suspicious' : 'Observed'}</span></td>
             <td class="small-text muted">${LQ.fmtRelTime(r.first_seen)}</td>
           </tr>`).join('') : '<tr><td colspan="4" class="muted small-text">No newly observed domains yet.</td></tr>';
+      }
+
+      const docBody = document.getElementById('dash-docker-body');
+      if (docBody && d.dockerMon) {
+        if (!d.dockerMon.available) {
+          docBody.innerHTML = `<tr><td colspan="4" class="muted small-text">${LQ.esc(d.dockerMon.reason)}</td></tr>`;
+        } else {
+          const rows = d.dockerMon.containers || [];
+          docBody.innerHTML = rows.length ? rows.map((c) => `
+            <tr>
+              <td><strong>${LQ.esc(c.name)}</strong></td>
+              <td><span class="pill ${c.state === 'running' ? 'pill-green' : 'pill-red'}">${LQ.esc(c.health ? `${c.state} (${c.health})` : c.state)}</span></td>
+              <td class="mono small-text">${c.cpu_percent !== null ? c.cpu_percent + '%' : '-'}</td>
+              <td class="mono small-text">${c.mem_mb !== null ? c.mem_mb + ' MB' : '-'}</td>
+            </tr>`).join('') : '<tr><td colspan="4" class="muted small-text">No containers found.</td></tr>';
+        }
+      }
+
+      const dashHostMeta = document.getElementById('dash-host-meta');
+      if (dashHostMeta && d.hostMon?.current) {
+        const hc = d.hostMon.current;
+        const tStr = hc.tempC !== null && hc.tempC !== undefined ? ` • ${hc.tempC}°C` : '';
+        dashHostMeta.textContent = `CPU ${hc.cpuPct}% • RAM ${hc.ramPct}% (${hc.ramUsedGb}/${hc.ramTotalGb} GB) • Disk ${hc.diskPct}%${tStr} • ↓${hc.rxMbps} ↑${hc.txMbps} Mbps`;
+        if (typeof LQ.drawDualLineChart === 'function') {
+          LQ.drawDualLineChart(document.getElementById('dash-host-cpu'), d.hostMon.history || [], { key: 'cpuPct', color: '#0ea5e9', unit: '%' }, { key: 'ramPct', color: '#8b5cf6' }, 100);
+          LQ.drawDualLineChart(document.getElementById('dash-host-net'), d.hostMon.history || [], { key: 'rxMbps', color: '#0ea5e9', unit: 'M' }, { key: 'txMbps', color: '#22c55e' });
+        }
+      }
+
+      const dnsbBody = document.getElementById('dash-dnsb-body');
+      if (dnsbBody && d.dnsBench) {
+        const rows = d.dnsBench.results || [];
+        dnsbBody.innerHTML = rows.length ? rows.map((r, idx) => `
+          <tr>
+            <td><strong>${LQ.esc(r.name)}</strong> ${idx === 0 && r.ok ? '<span class="pill pill-green">Fastest</span>' : ''}</td>
+            <td><span class="pill ${r.ok ? 'pill-green' : 'pill-red'}">${r.ok ? 'OK' : 'Fail'}</span></td>
+            <td class="mono small-text">${r.rtt_ms !== null ? r.rtt_ms + ' ms' : '-'}</td>
+            <td class="mono small-text muted">${r.avg_rtt_ms !== null ? r.avg_rtt_ms + ' ms' : '-'}</td>
+          </tr>`).join('') : '<tr><td colspan="4" class="muted small-text">No benchmark data yet.</td></tr>';
+      }
+
+      const tsBody = document.getElementById('dash-ts-body');
+      const tsMeta = document.getElementById('dash-ts-meta');
+      if (tsBody && d.tailscaleMon) {
+        const ts = d.tailscaleMon;
+        const nodes = ts.self ? [ts.self, ...(ts.peers || [])] : (ts.peers || []);
+        const onlineCount = nodes.filter((n) => n.online).length;
+        if (tsMeta) {
+          tsMeta.textContent = ts.running
+            ? `${ts.tailnet_name || 'Tailnet'} • ${onlineCount}/${nodes.length} online`
+            : `Backend: ${ts.backend_state || 'Unavailable'}`;
+        }
+        tsBody.innerHTML = nodes.length ? nodes.slice(0, 12).map((n) => `
+          <tr>
+            <td><strong>${LQ.esc(n.hostname || 'unknown')}</strong>${n.is_self ? ' <span class="pill pill-blue">Self</span>' : ''}</td>
+            <td><span class="pill ${n.online ? 'pill-green' : ''}">${n.online ? (n.active ? 'Active' : 'Online') : 'Offline'}</span></td>
+            <td class="mono small-text">${LQ.esc(n.ip || '-')}</td>
+            <td class="mono small-text muted">${LQ.esc(n.connection || '-')}</td>
+          </tr>`).join('') : '<tr><td colspan="4" class="muted small-text">No Tailscale mesh devices found.</td></tr>';
       }
     }
 
@@ -569,6 +710,14 @@
       if (kpiAlert) kpiAlert.onclick = () => LQ.navigate('lan-devices');
       if (openTail) openTail.onclick = () => LQ.navigate('taillog');
       if (openUptime) openUptime.onclick = () => LQ.navigate('uptime');
+      const openDoc = document.getElementById('dash-open-docker');
+      const openDnsb = document.getElementById('dash-open-dnsb');
+      const openHost = document.getElementById('dash-open-host');
+      const openTs = document.getElementById('dash-open-ts');
+      if (openDoc) openDoc.onclick = () => LQ.navigate('uptime');
+      if (openDnsb) openDnsb.onclick = () => LQ.navigate('uptime');
+      if (openHost) openHost.onclick = () => { LQ.state.uptimeTab = 'host'; LQ.navigate('uptime'); };
+      if (openTs) openTs.onclick = () => { LQ.state.uptimeTab = 'tailscale'; LQ.navigate('uptime'); };
       if (openSt) openSt.onclick = () => LQ.navigate('speedtest');
       if (openSsl) openSsl.onclick = () => LQ.navigate('ssl-monitor');
       if (openSnmp) openSnmp.onclick = () => LQ.navigate('snmp-ddns');
@@ -1772,11 +1921,23 @@
     };
   };
 
-  /* ==================== Settings: Privacy & System ==================== */
+  /* ==================== Settings: Privacy, Theme & System ==================== */
   v['settings-privacy'] = async function (el) {
     const { settings } = await LQ.api('GET', '/api/settings');
+    const curThemeId = LQ.state.auth.theme || settings.ui?.theme || 'dark';
     el.innerHTML = `
-      <div class="page-header"><div><h2>Privacy, Retention &amp; System Controls</h2><div class="page-sub">Configure query privacy levels, Gravity auto-sync schedule, and maintenance actions</div></div></div>
+      <div class="page-header"><div><h2>Privacy, Theme &amp; System Controls</h2><div class="page-sub">Choose your UI theme, query privacy levels, Gravity auto-sync schedule, and maintenance actions</div></div></div>
+      <div class="card stack-md">
+        <h3 class="card-title">Theme &amp; Appearance</h3>
+        <div class="row-gap">
+          ${LQ.THEMES.map((t) => `
+            <button class="btn ${t.id === curThemeId ? 'btn-primary' : ''}" data-settings-theme="${t.id}" type="button">
+              <span class="theme-swatch" style="background:${t.swatch};"></span>
+              <span>${LQ.esc(t.label)}</span>
+              ${t.id === curThemeId ? '<span>&#10003;</span>' : ''}
+            </button>`).join('')}
+        </div>
+      </div>
       <div class="grid-2">
         <form id="priv-form" class="card stack-md">
           <h3 class="card-title">Privacy &amp; Retention</h3>
@@ -1806,6 +1967,10 @@
           <button class="btn btn-danger" id="sys-flush-devs">Clear Discovered LAN Devices</button>
         </div>
       </div>`;
+
+    el.querySelectorAll('[data-settings-theme]').forEach((b) => {
+      b.onclick = () => LQ.setTheme(b.dataset.settingsTheme);
+    });
 
     document.getElementById('priv-form').onsubmit = async (e) => {
       e.preventDefault();

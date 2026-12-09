@@ -1,8 +1,8 @@
 # LQUID8 Network Manager
 
-Open-source (MIT) **Pi-hole DNS Sinkhole** + **LAN Orangutan Network Device Monitor**, unified into a single Docker/Portainer web application.
+Open-source (MIT) **Pi-hole DNS Sinkhole**, **LAN Orangutan Network Device Monitor**, and **Service & Network Health Monitor**, unified into a single Docker/Portainer web application.
 
-See every device on your LAN, what DNS queries each device is making in real time, and which domains were blocked for each device — while subscribing directly to GitHub blocklists, custom allowlists (Antigravity), group rules, local DNS, and optional DHCP.
+See every device on your LAN, what DNS queries each device is making in real time, and which domains were blocked for each device — while monitoring TCP/ICMP services, live Linux host CPU/RAM/Disk/Temperature/Network throughput, WAN/ISP outages, Docker containers, DNS resolver latency, and your Tailscale mesh network.
 
 ---
 
@@ -25,6 +25,18 @@ See every device on your LAN, what DNS queries each device is making in real tim
 - **Optional Built-In DHCP Server**: Powered by `dnsmasq` in DHCP-only mode (`port=0`) with static reservations and active lease inspection.
 - **Teleporter Backup & Restore**: Portable JSON export and selective import across all Pi-hole & LAN Orangutan tables.
 
+### Service & Network Health Monitor
+- **Ping & TCP Services**: Monitor LAN and WAN hosts via ICMP Ping or TCP Port/Service probes (`22` SSH, `80` HTTP, `443` HTTPS, `445` SMB, `3389` RDP, `5432` Postgres, `8080` WebUI, or custom ports) with live 5-second SSE updates, 24h uptime %, packet loss, and RTT sparklines.
+- **Server & Host (Live)**: Real-time Linux host telemetry via SSE — live graphs for **CPU load %**, **RAM %**, **Disk space usage** (with configurable low-disk alert thresholds), **CPU temperature (°C)**, and **Ethernet/Wi-Fi Rx/Tx Mbps**, plus a live summary pill in the top status bar.
+- **WAN & ISP Timeline**: Live public IP tracking and WAN/ISP outage incident timeline.
+- **Docker Containers**: Live container state, CPU %, and RAM usage (via mounted `/var/run/docker.sock`).
+- **DNS Resolver Benchmark**: Live RTT and rolling average latency comparison across upstream DNS resolvers.
+- **Tailscale Mesh**: Live tailnet status, Self host node, and peer reachability (`Online`/`Active`/`Offline`), Tailscale IPv4/IPv6, OS, `Direct` vs `DERP` relay path, Rx/Tx MB, last seen, and exit node badges (via mounted `/var/run/tailscale/tailscaled.sock` or `tailscale status --json` fallback).
+
+### Dashboard, Interface & Security
+- **Customizable Dashboard Widgets**: Toggle and reorder widgets including KPI Summary, Queries Over Time, Query Types & Upstreams, Live DNS Feed, Service & Network Health, **Linux Server Live Graphs**, **Docker Container Health**, **DNS Resolver Latency Benchmark**, **Tailscale Mesh Status**, Speedtest.net Bandwidth History, HTTP/SSL Certificate Monitor, SNMP Interface Bandwidth, and Newly Observed & Threat Domains.
+- **Top-Bar Controls & Settings Cog**: Quick access to **DNS Blocking** status, **LAN Online** count, **Live Host Telemetry** pill, **Notifications**, and the top-right **Settings Cog** menu (DNS Settings, LAN & Webhooks, Privacy & System, Remote Access & Users, Teleporter Backup, and Themes).
+
 ### GitHub Blocklists & Gravity Sync
 - **1-Click GitHub Blocklist Library**: Built-in curated catalog featuring StevenBlack Unified Hosts, HaGeZi (Light / Normal / Pro / TIF / DoH Bypass / Telemetry), OISD, AdGuard DNS Filter, Phishing Army, URLHaus, and AnudeepND Whitelist.
 - **Automatic GitHub URL Normalization**: Paste any standard `https://github.com/<owner>/<repo>/blob/<branch>/<path>` URL and LQUID8 automatically converts it to `raw.githubusercontent.com`.
@@ -36,25 +48,31 @@ See every device on your LAN, what DNS queries each device is making in real tim
 - **Per-Device DNS & Blocked Domains Drawer**: Click any device to inspect its live **DNS Queries**, **Blocked Domains** (with hit count & reason/blocklist), **Top Permitted Domains & 24h Hourly Chart**, and 1-click **Allow / Block / Pi-hole Group Assignment**.
 - **Snapshots & Diffs**: Capture network inventory snapshots and diff `Added`, `Removed`, and `Changed` devices, or download a self-contained HTML Network & DNS Report.
 - **Webhook Alerts**: Native payloads for Discord, Slack, Telegram, ntfy, and Home Assistant/JSON on `device.new`, `device.unexpected`, `device.missing`, and `device.moved`.
-- **Tailscale Support**: View tailnet status and sync Tailscale peers into your inventory.
 
 ---
 
-## Deploying on Portainer
+## Deploying on Portainer / Docker Compose
 
 ### Method 1: Deploy from Git Repository (Recommended)
 1. Push `LQUID8-Network-Manager` to your Git repository (GitHub, GitLab, or Gitea).
 2. In **Portainer** -> **Stacks** -> **+ Add stack** -> **Repository**.
 3. Enter your repository URL and set **Compose path** to `portainer-stack.yml`.
-4. Click **Deploy the stack**.
-5. Open `http://<YOUR-SERVER-IP>:8080` in your browser to run the Setup Wizard.
+4. Adjust `PORT` (default `8085` in `portainer-stack.yml`), `DNS_PORT`, `DNS_BIND`, and `TZ` if needed.
+5. Click **Deploy the stack**.
+6. Open `http://<YOUR-SERVER-IP>:8085` in your browser to run the Setup Wizard.
 
-### Method 2: Build Locally & Deploy via Portainer Web Editor
+### Method 2: Build Locally & Deploy via Portainer / CLI
 ```bash
 cd LQUID8-Network-Manager
 docker build -t lquid8-network-manager:latest .
+docker compose -p lquid8-network-manager -f portainer-stack.yml up -d
 ```
-Then paste the contents of `portainer-stack.yml` into **Portainer** -> **Stacks** -> **+ Add stack** -> **Web editor** (removing `build: .` if using the pre-built local tag) and click **Deploy the stack**.
+
+### Optional Host Socket Mounts
+`portainer-stack.yml` mounts two read-only host sockets for live infrastructure monitoring:
+- `/var/run/docker.sock:/var/run/docker.sock:ro` — Enables live **Docker Containers** monitoring.
+- `/var/run/tailscale/tailscaled.sock:/var/run/tailscale/tailscaled.sock:ro` — Enables live **Tailscale Mesh** status for your host's tailnet.
+  > **Note:** If Tailscale is **not** installed on your Docker host, remove or comment out the `tailscaled.sock` volume line in `portainer-stack.yml` before deploying so Docker does not create an empty directory at that path.
 
 ### Router & Device Configuration
 Set your router's LAN DHCP **Primary DNS** to `<YOUR-SERVER-IP>` (or enable LQUID8's built-in DHCP server after disabling your router's DHCP server).
@@ -62,7 +80,7 @@ Set your router's LAN DHCP **Primary DNS** to `<YOUR-SERVER-IP>` (or enable LQUI
 ### Linux `systemd-resolved` Port 53 Note
 If your Linux host already binds port `53` via `systemd-resolved` (`127.0.0.53:53`):
 - Either disable the stub listener in `/etc/systemd/resolved.conf` (`DNSStubListener=no`) and restart `systemd-resolved`,
-- Or set `DNS_PORT=5353` in your Portainer environment variables and map bridge port `53:5353/tcp` and `53:5353/udp`.
+- Or set `DNS_BIND=<YOUR-SERVER-LAN-IP>` (to avoid colliding with `127.0.0.53:53`), or set `DNS_PORT=5353` and map bridge port `53:5353/tcp` and `53:5353/udp`.
 
 ---
 

@@ -48,10 +48,10 @@
       const dd = document.getElementById('blk-dropdown');
       if (dd) dd.classList.add('hidden');
     }
-    if (LQ.state.themeDropdownOpen) {
-      LQ.state.themeDropdownOpen = false;
-      const td = document.getElementById('theme-dropdown');
-      if (td) td.classList.add('hidden');
+    if (LQ.state.settingsDropdownOpen) {
+      LQ.state.settingsDropdownOpen = false;
+      const sd = document.getElementById('settings-dropdown');
+      if (sd) sd.classList.add('hidden');
     }
     if (LQ.state.notifDropdownOpen) {
       LQ.state.notifDropdownOpen = false;

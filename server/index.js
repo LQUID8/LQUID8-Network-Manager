@@ -28,6 +28,10 @@ const sslMonitor = require('./sslMonitor');
 const snmpPoller = require('./snmpPoller');
 const ddnsUpdater = require('./ddnsUpdater');
 const notificationHub = require('./notificationHub');
+const dockerMonitor = require('./dockerMonitor');
+const dnsBenchmark = require('./dnsBenchmark');
+const wanMonitor = require('./wanMonitor');
+const hostMonitor = require('./hostMonitor');
 
 let httpServer = null;
 let maintenanceTimer = null;
@@ -263,6 +267,7 @@ function createApp() {
         const ra = auth.listRemoteClients();
         return { activeCount: ra.activeCount, adminCount: ra.adminCount, standardCount: ra.standardCount };
       })(),
+      host: hostMonitor.getLatestHostTelemetry().current,
       system: {
         processRssMb: Math.round(mem.rss / 1024 / 1024),
         usedMemMb: totalMemMb - freeMemMb,
@@ -1447,7 +1452,7 @@ function createApp() {
   app.post('/api/uptime/targets', auth.requireAdmin, async (req, res) => {
     try {
       const created = db.createUptimeTarget(req.body || {});
-      const sample = await uptimeMonitor.pingHost(created.host);
+      const sample = await uptimeMonitor.probeTarget(created);
       db.recordUptimeSample(created.id, sample);
       res.status(201).json({ ...db.getUptimeTargetById(created.id), history: db.getUptimeHistory(created.id, 24) });
     } catch (err) {
@@ -1464,6 +1469,85 @@ function createApp() {
   app.post('/api/uptime/probe', auth.requireAdmin, async (req, res) => {
     const results = await uptimeMonitor.probeAllTargets();
     res.json({ results });
+  });
+
+  /* ==================== Unified Monitoring: Docker, DNS Benchmark, WAN Incidents ==================== */
+  app.get('/api/monitor/docker', async (req, res) => {
+    const out = await dockerMonitor.listContainers({ withStats: req.query.stats !== 'false' });
+    res.json(out);
+  });
+
+  app.get('/api/monitor/dns-benchmark', async (req, res) => {
+    const latest = dnsBenchmark.getLatestBenchmark() || await dnsBenchmark.runBenchmark();
+    res.json(latest);
+  });
+
+  app.post('/api/monitor/dns-benchmark/run', auth.requireAdmin, async (req, res) => {
+    const out = await dnsBenchmark.runBenchmark();
+    res.json(out);
+  });
+
+  app.get('/api/monitor/wan-incidents', (req, res) => {
+    res.json({
+      incidents: db.listWanIncidents(Number(req.query.limit) || 100),
+      openOutage: db.getOpenWanOutage(),
+      publicIp: wanMonitor.getLastKnownPublicIp()
+    });
+  });
+
+  app.post('/api/monitor/wan-incidents/check', auth.requireAdmin, async (req, res) => {
+    const ipRes = await wanMonitor.checkPublicIpChange();
+    const results = await uptimeMonitor.probeAllTargets();
+    res.json({
+      ipRes,
+      results,
+      incidents: db.listWanIncidents(100),
+      openOutage: db.getOpenWanOutage(),
+      publicIp: wanMonitor.getLastKnownPublicIp()
+    });
+  });
+
+  app.delete('/api/monitor/wan-incidents', auth.requireAdmin, (req, res) => {
+    db.clearWanIncidents();
+    res.json({ ok: true });
+  });
+
+  app.get('/api/monitor/host', async (req, res) => {
+    let data = hostMonitor.getLatestHostTelemetry();
+    if (!data.current) {
+      await hostMonitor.collectSample();
+      data = hostMonitor.getLatestHostTelemetry();
+    }
+    res.json(data);
+  });
+
+  app.get('/api/monitor/host/stream', (req, res) => {
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache',
+      Connection: 'keep-alive'
+    });
+    res.write(': connected\n\n');
+
+    const initial = hostMonitor.getLatestHostTelemetry();
+    if (initial.current) {
+      res.write(`event: host\ndata: ${JSON.stringify(initial)}\n\n`);
+    }
+
+    const onSample = (payload) => {
+      try {
+        res.write(`event: host\ndata: ${JSON.stringify(payload)}\n\n`);
+      } catch { /* ignore */ }
+    };
+    hostMonitor.onHostSample(onSample);
+    const keepAlive = setInterval(() => {
+      try { res.write(': ping\n\n'); } catch { /* ignore */ }
+    }, 15000);
+
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      hostMonitor.offHostSample(onSample);
+    });
   });
 
   app.get('/api/topology', async (req, res) => {
@@ -1876,6 +1960,10 @@ async function startServer(opts = {}) {
     sslMonitor.startSslMonitor();
     snmpPoller.startSnmpPoller();
     ddnsUpdater.startDdnsScheduler();
+    dockerMonitor.startDockerMonitor();
+    dnsBenchmark.startDnsBenchmark();
+    wanMonitor.startWanMonitor();
+    hostMonitor.startHostMonitor();
     startMaintenanceTimer();
   }
 
@@ -1902,6 +1990,10 @@ async function stopServer() {
   sslMonitor.stopSslMonitor();
   snmpPoller.stopSnmpPoller();
   ddnsUpdater.stopDdnsScheduler();
+  dockerMonitor.stopDockerMonitor();
+  dnsBenchmark.stopDnsBenchmark();
+  wanMonitor.stopWanMonitor();
+  hostMonitor.stopHostMonitor();
   stopMaintenanceTimer();
   await unboundManager.stopUnbound();
   await dhcpManager.stopDhcp();

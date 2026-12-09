@@ -248,64 +248,293 @@
   LQ.buildSparklineSvg = buildSparklineSvg;
 
   let uptimeStream = null;
+  let hostStream = null;
   let uptimeTickTimer = null;
 
   function stopUptimeLive() {
     if (uptimeStream) { try { uptimeStream.close(); } catch { /* ignore */ } uptimeStream = null; }
+    if (hostStream) { try { hostStream.close(); } catch { /* ignore */ } hostStream = null; }
     if (uptimeTickTimer) { clearInterval(uptimeTickTimer); uptimeTickTimer = null; }
   }
 
+  LQ.drawDualLineChart = function (canvas, rows, seriesA, seriesB = null, fixedMax = null) {
+    if (!canvas) return;
+    const dpr = window.devicePixelRatio || 1;
+    const rect = canvas.getBoundingClientRect();
+    const w = Math.max(280, rect.width || 560);
+    const h = 190;
+    canvas.width = w * dpr;
+    canvas.height = h * dpr;
+    const ctx = canvas.getContext('2d');
+    ctx.scale(dpr, dpr);
+
+    const cs = getComputedStyle(document.documentElement);
+    const gridCol = cs.getPropertyValue('--border').trim() || '#26354d';
+    const textCol = cs.getPropertyValue('--muted').trim() || '#8ea0b8';
+
+    ctx.clearRect(0, 0, w, h);
+    if (!rows || rows.length < 2) {
+      ctx.fillStyle = textCol;
+      ctx.font = '12.5px sans-serif';
+      ctx.fillText('Collecting live samples...', 16, 40);
+      return;
+    }
+
+    const padL = 44, padR = 12, padT = 14, padB = 24;
+    const plotW = w - padL - padR;
+    const plotH = h - padT - padB;
+    const allVals = [];
+    rows.forEach((r) => {
+      if (r[seriesA.key] !== null && r[seriesA.key] !== undefined) allVals.push(Number(r[seriesA.key]));
+      if (seriesB && r[seriesB.key] !== null && r[seriesB.key] !== undefined) allVals.push(Number(r[seriesB.key]));
+    });
+    const maxVal = fixedMax || Math.max(5, ...(allVals.length ? allVals : [10]));
+
+    ctx.strokeStyle = gridCol;
+    ctx.lineWidth = 1;
+    ctx.fillStyle = textCol;
+    ctx.font = '11px sans-serif';
+    for (let i = 0; i <= 4; i++) {
+      const y = padT + (plotH * i) / 4;
+      ctx.beginPath();
+      ctx.moveTo(padL, y);
+      ctx.lineTo(w - padR, y);
+      ctx.stroke();
+      const lbl = (maxVal * (1 - i / 4)).toFixed(maxVal >= 20 ? 0 : 1);
+      ctx.fillText(`${lbl}${seriesA.unit || ''}`, 4, y + 4);
+    }
+
+    const drawSeries = (s) => {
+      if (!s) return;
+      ctx.strokeStyle = s.color;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      let started = false;
+      rows.forEach((r, idx) => {
+        const raw = r[s.key];
+        if (raw === null || raw === undefined) return;
+        const x = padL + (idx / (rows.length - 1)) * plotW;
+        const y = padT + plotH - ((Math.min(maxVal, Number(raw)) / maxVal) * plotH);
+        if (!started) { ctx.moveTo(x, y); started = true; }
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+    };
+
+    drawSeries(seriesA);
+    if (seriesB) drawSeries(seriesB);
+
+    ctx.fillStyle = textCol;
+    const first = rows[0];
+    const last = rows[rows.length - 1];
+    if (first?.ts) ctx.fillText(new Date(first.ts).toLocaleTimeString(), padL, h - 6);
+    if (last?.ts) ctx.fillText(new Date(last.ts).toLocaleTimeString(), w - padR - 64, h - 6);
+  };
+
+  let uptimeTab = 'targets';
+
   v.uptime = async function (el) {
     stopUptimeLive();
+    if (LQ.state.uptimeTab) {
+      uptimeTab = LQ.state.uptimeTab;
+      LQ.state.uptimeTab = null;
+    }
     let liveEnabled = true;
     let latestTargets = (await LQ.api('GET', '/api/uptime?hours=24')).targets || [];
+    let wanData = { incidents: [], openOutage: null, publicIp: '' };
+    let dockerData = { available: true, containers: [] };
+    let dnsBenchData = { results: [], fastest: null, checkedAt: null };
+    let hostData = { current: null, history: [], diskWarnPct: 85 };
+    let tailscaleData = { running: false, connected: false, backend_state: 'Unknown', tailnet_name: '', self: null, peer_count: 0, online_peers: 0, peers: [] };
+
+    if (uptimeTab === 'wan') {
+      wanData = await LQ.api('GET', '/api/monitor/wan-incidents').catch(() => wanData);
+    } else if (uptimeTab === 'docker') {
+      dockerData = await LQ.api('GET', '/api/monitor/docker').catch(() => dockerData);
+    } else if (uptimeTab === 'dns') {
+      dnsBenchData = await LQ.api('GET', '/api/monitor/dns-benchmark').catch(() => dnsBenchData);
+    } else if (uptimeTab === 'host') {
+      hostData = await LQ.api('GET', '/api/monitor/host').catch(() => hostData);
+    } else if (uptimeTab === 'tailscale') {
+      tailscaleData = await LQ.api('GET', '/api/lan/tailscale').catch(() => tailscaleData);
+    }
 
     el.innerHTML = `
       <div class="page-header">
         <div>
           <div class="row-gap">
-            <h2>Latency &amp; Uptime Monitor</h2>
+            <h2>Service &amp; Network Health Monitor</h2>
             <span class="pill pill-green" id="up-live-pill"><span class="dot dot-green"></span> Live (5s)</span>
           </div>
-          <div class="page-sub">Continuous ping/RTT, packet loss, and 24-hour uptime tracking &bull; <span id="up-last-upd">Updated ${new Date().toLocaleTimeString()}</span></div>
+          <div class="page-sub">Live Ping/TCP services, WAN &amp; ISP outage timeline, Docker containers &amp; DNS resolver speed &bull; <span id="up-last-upd">Updated ${new Date().toLocaleTimeString()}</span></div>
         </div>
         <div class="row-gap">
           <button class="btn btn-sm" id="up-live-toggle" type="button">Pause Live</button>
-          <button class="btn btn-sm btn-primary" id="up-probe-now" type="button">Probe All Now</button>
+          <button class="btn btn-sm btn-primary" id="up-probe-now" type="button">Refresh / Probe Now</button>
         </div>
       </div>
 
-      <div class="card">
-        <form id="up-add-form" class="form-grid">
-          <label class="field">Target Name<input type="text" id="up-name" required placeholder="e.g. Synology NAS or Google WAN"></label>
-          <label class="field">Host or IP<input type="text" id="up-host" required placeholder="192.168.68.1 or 8.8.8.8"></label>
-          <label class="field">Category
-            <select id="up-kind">
-              <option value="lan">LAN Device / Gateway</option>
-              <option value="wan">WAN / Internet</option>
-            </select>
-          </label>
-          <div style="display:flex;align-items:flex-end;"><button class="btn btn-primary btn-sm" type="submit">Add Monitor Target</button></div>
-        </form>
+      <div class="filter-pills" style="margin-bottom:14px;">
+        <button class="filter-pill ${uptimeTab === 'targets' ? 'active' : ''}" data-up-tab="targets" type="button">Ping &amp; TCP Services (${latestTargets.length})</button>
+        <button class="filter-pill ${uptimeTab === 'host' ? 'active' : ''}" data-up-tab="host" type="button">Server &amp; Host (Live)</button>
+        <button class="filter-pill ${uptimeTab === 'wan' ? 'active' : ''}" data-up-tab="wan" type="button">WAN &amp; ISP Timeline</button>
+        <button class="filter-pill ${uptimeTab === 'docker' ? 'active' : ''}" data-up-tab="docker" type="button">Docker Containers</button>
+        <button class="filter-pill ${uptimeTab === 'dns' ? 'active' : ''}" data-up-tab="dns" type="button">DNS Resolver Benchmark</button>
+        <button class="filter-pill ${uptimeTab === 'tailscale' ? 'active' : ''}" data-up-tab="tailscale" type="button">Tailscale Mesh</button>
       </div>
 
-      <div class="grid-2" id="up-targets-grid"></div>`;
+      ${uptimeTab === 'host' ? `<div id="host-live-root" class="stack-md"></div>` : ''}
+      ${uptimeTab === 'tailscale' ? `<div id="tailscale-live-root" class="stack-md"></div>` : ''}
+
+      ${uptimeTab === 'targets' ? `
+        <div class="card">
+          <form id="up-add-form" class="form-grid">
+            <label class="field">Target Name<input type="text" id="up-name" required placeholder="e.g. QNAP SMB, SSH Server, or Google WAN"></label>
+            <label class="field">Host or IP<input type="text" id="up-host" required placeholder="192.168.68.65 or 8.8.8.8"></label>
+            <label class="field">Category
+              <select id="up-kind">
+                <option value="lan">LAN Device / Service</option>
+                <option value="wan">WAN / Internet</option>
+              </select>
+            </label>
+            <label class="field">Probe Type
+              <select id="up-probe-type">
+                <option value="ping">ICMP Ping (Host)</option>
+                <option value="tcp">TCP Port / Service</option>
+              </select>
+            </label>
+            <label class="field hidden" id="up-port-wrap">TCP Port (1–65535)
+              <input type="number" id="up-port" min="1" max="65535" placeholder="e.g. 445, 22, 3389, 443">
+            </label>
+            <div style="display:flex;align-items:flex-end;"><button class="btn btn-primary btn-sm" type="submit">Add Monitor Target</button></div>
+          </form>
+          <div class="row-gap small-text hidden" id="up-port-presets" style="margin-top:10px;">
+            <span class="muted">Quick Ports:</span>
+            <button class="btn btn-xs" type="button" data-port-preset="22" data-port-name="SSH">22 (SSH)</button>
+            <button class="btn btn-xs" type="button" data-port-preset="80" data-port-name="HTTP">80 (HTTP)</button>
+            <button class="btn btn-xs" type="button" data-port-preset="443" data-port-name="HTTPS">443 (HTTPS)</button>
+            <button class="btn btn-xs" type="button" data-port-preset="445" data-port-name="SMB">445 (SMB)</button>
+            <button class="btn btn-xs" type="button" data-port-preset="3389" data-port-name="RDP">3389 (RDP)</button>
+            <button class="btn btn-xs" type="button" data-port-preset="5432" data-port-name="Postgres">5432 (Postgres)</button>
+            <button class="btn btn-xs" type="button" data-port-preset="8080" data-port-name="WebUI">8080 (WebUI)</button>
+          </div>
+        </div>
+        <div class="grid-2" id="up-targets-grid"></div>
+      ` : ''}
+
+      ${uptimeTab === 'wan' ? `
+        <div class="card stack-md">
+          <div class="card-header" style="margin-bottom:0;">
+            <div>
+              <h3 class="card-title">WAN &amp; ISP Incident Timeline</h3>
+              <div class="small-text muted">Current Public IP: <code>${LQ.esc(wanData.publicIp || 'Detecting...')}</code> &bull; ${wanData.openOutage ? '<span style="color:var(--danger);font-weight:700;">OUTAGE IN PROGRESS</span>' : '<span style="color:var(--accent);font-weight:700;">WAN Online</span>'}</div>
+            </div>
+            <div class="row-gap">
+              <button class="btn btn-sm btn-primary" id="wan-check-btn" type="button">Check WAN &amp; IP Now</button>
+              <button class="btn btn-sm btn-danger" id="wan-clear-btn" type="button">Clear Timeline</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Started</th><th>Type</th><th>Duration</th><th>Summary &amp; Traceroute</th></tr></thead>
+              <tbody>
+                ${(wanData.incidents || []).length ? wanData.incidents.map((inc) => `
+                  <tr>
+                    <td class="small-text muted">${LQ.fmtTime(inc.started_at)}</td>
+                    <td><span class="pill ${inc.kind === 'outage' ? (inc.ended_at ? 'pill-amber' : 'pill-red') : 'pill-blue'}">${LQ.esc(inc.kind === 'outage' ? (inc.ended_at ? 'Outage' : 'Active Outage') : 'IP Change')}</span></td>
+                    <td class="mono small-text">${inc.duration_sec !== null && inc.duration_sec !== undefined ? `${inc.duration_sec}s` : (inc.ended_at ? '-' : 'Ongoing')}</td>
+                    <td>
+                      <div class="small-text"><strong>${LQ.esc(inc.summary)}</strong></div>
+                      ${inc.traceroute ? `<details style="margin-top:4px;"><summary class="small-text muted" style="cursor:pointer;">View Captured Traceroute</summary><pre class="terminal-log" style="margin-top:6px;max-height:180px;">${LQ.esc(inc.traceroute)}</pre></details>` : ''}
+                    </td>
+                  </tr>`).join('') : '<tr><td colspan="4" class="muted">No WAN outages or public IP changes recorded yet.</td></tr>'}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      ` : ''}
+
+      ${uptimeTab === 'docker' ? `
+        <div class="card stack-md">
+          <div class="card-header" style="margin-bottom:0;">
+            <div>
+              <h3 class="card-title">Docker Container Health Monitor</h3>
+              <div class="small-text muted">Live status, CPU, and RAM usage of containers on this Docker host</div>
+            </div>
+            <button class="btn btn-sm" id="doc-refresh-btn" type="button">Refresh Containers</button>
+          </div>
+          ${!dockerData.available ? `<div class="info-banner">${LQ.esc(dockerData.reason)}</div>` : `
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Container</th><th>Image</th><th>State</th><th>CPU %</th><th>Memory</th><th>Status</th></tr></thead>
+                <tbody>
+                  ${(dockerData.containers || []).length ? dockerData.containers.map((c) => `
+                    <tr>
+                      <td><strong>${LQ.esc(c.name)}</strong><div class="mono small-text muted">${LQ.esc(c.id)}</div></td>
+                      <td class="mono small-text">${LQ.esc(c.image)}</td>
+                      <td><span class="pill ${c.state === 'running' ? (c.health === 'unhealthy' ? 'pill-amber' : 'pill-green') : 'pill-red'}">${LQ.esc(c.health ? `${c.state} (${c.health})` : c.state)}</span></td>
+                      <td class="mono small-text">${c.cpu_percent !== null ? c.cpu_percent + '%' : '-'}</td>
+                      <td class="mono small-text">${c.mem_mb !== null ? `${c.mem_mb} MB` + (c.mem_limit_mb ? ` / ${c.mem_limit_mb} MB` : '') : '-'}</td>
+                      <td class="small-text muted">${LQ.esc(c.status)}</td>
+                    </tr>`).join('') : '<tr><td colspan="6" class="muted">No containers found.</td></tr>'}
+                </tbody>
+              </table>
+            </div>`}
+        </div>
+      ` : ''}
+
+      ${uptimeTab === 'dns' ? `
+        <div class="card stack-md">
+          <div class="card-header" style="margin-bottom:0;">
+            <div>
+              <h3 class="card-title">Upstream DNS Resolver Latency &amp; Health Benchmark</h3>
+              <div class="small-text muted">${dnsBenchData.fastest ? `Fastest right now: <strong>${LQ.esc(dnsBenchData.fastest.name)} (${dnsBenchData.fastest.rtt_ms} ms)</strong>` : 'Run a live benchmark across public & local resolvers'}</div>
+            </div>
+            <button class="btn btn-sm btn-primary" id="dnsb-run-btn" type="button">Run Benchmark Now</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Resolver</th><th>Address</th><th>Status</th><th>Live RTT</th><th>Rolling Avg</th></tr></thead>
+              <tbody>
+                ${(dnsBenchData.results || []).length ? dnsBenchData.results.map((r, idx) => `
+                  <tr>
+                    <td><strong>${LQ.esc(r.name)}</strong> ${idx === 0 && r.ok ? '<span class="pill pill-green" style="margin-left:6px;">Fastest</span>' : ''}</td>
+                    <td class="mono small-text">${LQ.esc(r.host)}:${r.port}</td>
+                    <td><span class="pill ${r.ok ? 'pill-green' : 'pill-red'}">${r.ok ? 'OK' : LQ.esc(r.error || 'Fail')}</span></td>
+                    <td class="mono" style="font-weight:700;color:${r.ok ? 'var(--primary)' : 'var(--danger)'};">${r.rtt_ms !== null ? r.rtt_ms + ' ms' : '-'}</td>
+                    <td class="mono small-text muted">${r.avg_rtt_ms !== null ? r.avg_rtt_ms + ' ms' : '-'}</td>
+                  </tr>`).join('') : '<tr><td colspan="5" class="muted">Benchmark results loading...</td></tr>'}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      ` : ''}`;
+
+    el.querySelectorAll('[data-up-tab]').forEach((b) => {
+      b.onclick = () => {
+        uptimeTab = b.dataset.upTab;
+        v.uptime(el);
+      };
+    });
 
     function renderTargetsGrid(targets) {
       latestTargets = targets || [];
       const grid = document.getElementById('up-targets-grid');
-      if (!grid || LQ.state.route !== 'uptime') return;
+      if (!grid || LQ.state.route !== 'uptime' || uptimeTab !== 'targets') return;
       grid.innerHTML = latestTargets.length ? latestTargets.map((t) => {
         const stPill = t.last_alive === null
           ? '<span class="pill">Pending</span>'
           : (t.last_alive ? `<span class="pill pill-green">UP &bull; ${t.last_rtt_ms ?? '-'} ms</span>` : '<span class="pill pill-red">DOWN</span>');
+        const isTcp = t.probe_type === 'tcp' && t.port;
+        const addrLabel = isTcp ? `${t.host}:${t.port}` : t.host;
         return `
           <div class="card stack-sm" style="margin-bottom:0;">
             <div class="card-header" style="margin-bottom:4px;">
               <div>
                 <strong>${LQ.esc(t.name)}</strong>
                 <span class="pill pill-blue" style="margin-left:6px;">${LQ.esc(t.kind.toUpperCase())}</span>
-                <div class="mono small-text muted">${LQ.esc(t.host)}</div>
+                ${isTcp ? `<span class="pill pill-purple" style="margin-left:4px;">TCP :${t.port}</span>` : ''}
+                <div class="mono small-text muted">${LQ.esc(addrLabel)}</div>
               </div>
               <div class="row-gap">
                 ${stPill}
@@ -331,14 +560,319 @@
       });
     }
 
-    renderTargetsGrid(latestTargets);
+    if (uptimeTab === 'targets') {
+      renderTargetsGrid(latestTargets);
+
+      const probeTypeEl = document.getElementById('up-probe-type');
+      const portWrapEl = document.getElementById('up-port-wrap');
+      const presetsEl = document.getElementById('up-port-presets');
+      const portInputEl = document.getElementById('up-port');
+      probeTypeEl.onchange = () => {
+        const isTcp = probeTypeEl.value === 'tcp';
+        portWrapEl.classList.toggle('hidden', !isTcp);
+        presetsEl.classList.toggle('hidden', !isTcp);
+        portInputEl.required = isTcp;
+      };
+      presetsEl.querySelectorAll('[data-port-preset]').forEach((b) => {
+        b.onclick = () => {
+          portInputEl.value = b.dataset.portPreset;
+          const nameEl = document.getElementById('up-name');
+          if (nameEl && !nameEl.value.trim()) {
+            nameEl.value = `${b.dataset.portName} Service`;
+          }
+        };
+      });
+
+      document.getElementById('up-add-form').onsubmit = async (e) => {
+        e.preventDefault();
+        try {
+          const probeType = probeTypeEl.value;
+          await LQ.api('POST', '/api/uptime/targets', {
+            name: document.getElementById('up-name').value.trim(),
+            host: document.getElementById('up-host').value.trim(),
+            kind: document.getElementById('up-kind').value,
+            probe_type: probeType,
+            port: probeType === 'tcp' ? Number(portInputEl.value) : null
+          });
+          document.getElementById('up-name').value = '';
+          document.getElementById('up-host').value = '';
+          portInputEl.value = '';
+          const res = await LQ.api('GET', '/api/uptime?hours=24');
+          renderTargetsGrid(res.targets || []);
+          LQ.toast('Target added and probed', 'success');
+        } catch (err) { LQ.toast(err.message, 'error'); }
+      };
+    }
+
+    function renderHostMonitor(hd) {
+      const root = document.getElementById('host-live-root');
+      if (!root || LQ.state.route !== 'uptime' || uptimeTab !== 'host') return;
+      const c = hd?.current;
+      const hist = hd?.history || [];
+      if (!c) {
+        root.innerHTML = '<div class="card muted">Collecting host telemetry...</div>';
+        return;
+      }
+
+      if (!document.getElementById('host-cpu-val')) {
+        root.innerHTML = `
+          <div id="host-disk-warn" class="form-error hidden"></div>
+          <div class="kpi-grid">
+            <div class="kpi-card">
+              <div class="kpi-label">CPU Load</div>
+              <div class="kpi-value" id="host-cpu-val" style="color:var(--primary);">0%</div>
+              <div class="kpi-foot" id="host-cpu-foot">Load avg: 0</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">RAM Usage</div>
+              <div class="kpi-value" id="host-ram-val" style="color:var(--purple);">0%</div>
+              <div class="kpi-foot" id="host-ram-foot">0 / 0 GB</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">Disk Usage</div>
+              <div class="kpi-value" id="host-disk-val" style="color:var(--accent);">0%</div>
+              <div class="kpi-foot" id="host-disk-foot">0 GB free</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">CPU Temperature</div>
+              <div class="kpi-value" id="host-temp-val" style="color:var(--warning);">-</div>
+              <div class="kpi-foot" id="host-temp-foot">Thermal sensor</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">Network (<span id="host-iface-lbl">${LQ.esc(c.iface)}</span>)</div>
+              <div class="kpi-value" id="host-net-val" style="font-size:20px;">0 &darr; / 0 &uarr; <span style="font-size:12px;">Mbps</span></div>
+              <div class="kpi-foot" id="host-net-foot">Live Rx / Tx throughput</div>
+            </div>
+          </div>
+          <div class="grid-2">
+            <div class="card" style="margin-bottom:0;">
+              <div class="card-header">
+                <h3 class="card-title">CPU &amp; RAM % (Live)</h3>
+                <div class="row-gap small-text"><span class="pill pill-blue">CPU %</span><span class="pill pill-purple">RAM %</span></div>
+              </div>
+              <div class="chart-box"><canvas id="host-chart-cpu"></canvas></div>
+            </div>
+            <div class="card" style="margin-bottom:0;">
+              <div class="card-header">
+                <h3 class="card-title">Ethernet / Wi-Fi Throughput (Live)</h3>
+                <div class="row-gap small-text"><span class="pill pill-blue">Rx Mbps</span><span class="pill pill-green">Tx Mbps</span></div>
+              </div>
+              <div class="chart-box"><canvas id="host-chart-net"></canvas></div>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-header">
+              <h3 class="card-title">CPU Temperature (&deg;C) &amp; Storage</h3>
+              <span class="small-text muted" id="host-sys-meta"></span>
+            </div>
+            <div class="chart-box"><canvas id="host-chart-temp"></canvas></div>
+          </div>`;
+      }
+
+      const warnEl = document.getElementById('host-disk-warn');
+      if (warnEl) {
+        if (c.diskPct >= (hd.diskWarnPct || 85)) {
+          warnEl.textContent = `Low Disk Space Warning: ${c.diskMount} is ${c.diskPct}% full (${c.diskAvailGb} GB free of ${c.diskTotalGb} GB).`;
+          warnEl.classList.remove('hidden');
+        } else {
+          warnEl.classList.add('hidden');
+        }
+      }
+
+      document.getElementById('host-cpu-val').textContent = `${c.cpuPct}%`;
+      document.getElementById('host-cpu-foot').textContent = `1m: ${c.load1m} • 5m: ${c.load5m}`;
+      document.getElementById('host-ram-val').textContent = `${c.ramPct}%`;
+      document.getElementById('host-ram-foot').textContent = `${c.ramUsedGb} / ${c.ramTotalGb} GB`;
+      const dEl = document.getElementById('host-disk-val');
+      dEl.textContent = `${c.diskPct}%`;
+      dEl.style.color = c.diskPct >= 95 ? 'var(--danger)' : (c.diskPct >= 85 ? 'var(--warning)' : 'var(--accent)');
+      document.getElementById('host-disk-foot').textContent = `${c.diskAvailGb} GB free of ${c.diskTotalGb} GB (${c.diskMount})`;
+      document.getElementById('host-temp-val').textContent = c.tempC !== null && c.tempC !== undefined ? `${c.tempC}°C` : 'N/A';
+      document.getElementById('host-iface-lbl').textContent = c.iface || 'eth0';
+      document.getElementById('host-net-val').innerHTML = `${c.rxMbps} &darr; / ${c.txMbps} &uarr; <span style="font-size:12px;">Mbps</span>`;
+      const metaEl = document.getElementById('host-sys-meta');
+      if (metaEl) metaEl.textContent = `Host: ${c.hostname} • Uptime: ${Math.floor((c.uptimeSec || 0) / 3600)}h ${Math.floor(((c.uptimeSec || 0) % 3600) / 60)}m`;
+
+      LQ.drawDualLineChart(document.getElementById('host-chart-cpu'), hist, { key: 'cpuPct', color: '#0ea5e9', unit: '%' }, { key: 'ramPct', color: '#8b5cf6' }, 100);
+      LQ.drawDualLineChart(document.getElementById('host-chart-net'), hist, { key: 'rxMbps', color: '#0ea5e9', unit: 'M' }, { key: 'txMbps', color: '#22c55e' });
+      LQ.drawDualLineChart(document.getElementById('host-chart-temp'), hist, { key: 'tempC', color: '#f59e0b', unit: '°C' }, null, 100);
+    }
+
+    if (uptimeTab === 'host') {
+      renderHostMonitor(hostData);
+    }
+
+    if (uptimeTab === 'wan') {
+      document.getElementById('wan-check-btn').onclick = async () => {
+        await LQ.api('POST', '/api/monitor/wan-incidents/check', {});
+        LQ.toast('WAN & public IP check complete', 'success');
+        v.uptime(el);
+      };
+      document.getElementById('wan-clear-btn').onclick = async () => {
+        await LQ.api('DELETE', '/api/monitor/wan-incidents');
+        v.uptime(el);
+      };
+    }
+
+    if (uptimeTab === 'docker') {
+      const dr = document.getElementById('doc-refresh-btn');
+      if (dr) dr.onclick = () => v.uptime(el);
+    }
+
+    function renderTailscaleMesh(ts) {
+      const root = document.getElementById('tailscale-live-root');
+      if (!root || LQ.state.route !== 'uptime' || uptimeTab !== 'tailscale') return;
+      const peers = Array.isArray(ts?.peers) ? ts.peers : [];
+      const allNodes = ts?.self ? [ts.self, ...peers] : peers;
+      const onlineCount = allNodes.filter((n) => n.online).length;
+
+      if (!ts || !ts.running) {
+        root.innerHTML = `
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3 class="card-title">Tailscale Mesh Status</h3>
+                <div class="small-text muted">Backend State: <code>${LQ.esc(ts?.backend_state || 'Unavailable')}</code></div>
+              </div>
+              <span class="pill pill-red">Disconnected</span>
+            </div>
+            <div class="small-text muted">Tailscale daemon socket (<code>/var/run/tailscale/tailscaled.sock</code>) is not reachable or Tailscale is not running on this host.</div>
+          </div>`;
+        return;
+      }
+
+      root.innerHTML = `
+        <div class="stats-grid" style="grid-template-columns:repeat(auto-fit,minmax(175px,1fr));">
+          <div class="stat-card">
+            <div class="stat-label">Tailnet</div>
+            <div class="stat-value" style="font-size:1.05rem;">${LQ.esc(ts.tailnet_name || 'Connected')}</div>
+            <div class="stat-sub"><span class="pill ${ts.connected ? 'pill-green' : 'pill-amber'}">${LQ.esc(ts.backend_state)}</span></div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">Mesh Devices Online</div>
+            <div class="stat-value" style="color:${onlineCount > 0 ? 'var(--accent)' : 'var(--muted)'};">${onlineCount} / ${allNodes.length}</div>
+            <div class="stat-sub">${peers.length} peer${peers.length === 1 ? '' : 's'} + this host</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">This Host (Self)</div>
+            <div class="stat-value mono" style="font-size:1.05rem;">${LQ.esc(ts.self_ip || '-')}</div>
+            <div class="stat-sub">${LQ.esc(ts.self_hostname || '-')} ${ts.self?.relay ? '&bull; Relay ' + LQ.esc(ts.self.relay) : ''}</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">Daemon Version</div>
+            <div class="stat-value" style="font-size:0.95rem;">${LQ.esc((ts.version || '-').split('-')[0])}</div>
+            <div class="stat-sub">Source: ${LQ.esc(ts.source || 'socket')}</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">Tailscale Mesh Devices (${allNodes.length})</h3>
+              <div class="small-text muted">Live peer reachability, Direct vs DERP relay path, and traffic counters</div>
+            </div>
+            <span class="pill ${ts.connected ? 'pill-green' : 'pill-amber'}">${onlineCount} Online</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Device</th>
+                  <th>Status</th>
+                  <th>Tailscale IP</th>
+                  <th>OS</th>
+                  <th>Connection</th>
+                  <th>Rx / Tx</th>
+                  <th>Last Seen</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${allNodes.length ? allNodes.map((n) => {
+                  const statusPill = n.online
+                    ? `<span class="pill pill-green">${n.active ? 'Active' : 'Online'}</span>`
+                    : '<span class="pill">Offline</span>';
+                  const connColor = !n.online ? 'var(--muted)' : (String(n.connection || '').startsWith('Direct') ? 'var(--accent)' : 'var(--info)');
+                  return `
+                    <tr>
+                      <td>
+                        <strong>${LQ.esc(n.hostname || 'unknown')}</strong>
+                        ${n.is_self ? '<span class="pill pill-blue" style="margin-left:6px;">This Host</span>' : ''}
+                        ${n.exit_node ? '<span class="pill pill-purple" style="margin-left:6px;">Exit Node</span>' : ''}
+                        ${n.exit_node_option && !n.exit_node ? '<span class="pill" style="margin-left:6px;">Exit Capable</span>' : ''}
+                        <div class="small-text muted mono">${LQ.esc(n.dns_name || '')}</div>
+                      </td>
+                      <td>${statusPill}</td>
+                      <td class="mono small-text">
+                        <div>${LQ.esc(n.ip || '-')}</div>
+                        ${n.ipv6 ? `<div class="muted" style="font-size:11px;">${LQ.esc(n.ipv6)}</div>` : ''}
+                      </td>
+                      <td class="small-text">${LQ.esc(n.os || '-')}</td>
+                      <td class="mono small-text" style="color:${connColor};">${LQ.esc(n.connection || '-')}</td>
+                      <td class="mono small-text">${n.is_self ? '-' : `${Number(n.rx_mb || 0).toFixed(2)} / ${Number(n.tx_mb || 0).toFixed(2)} MB`}</td>
+                      <td class="small-text muted">${n.online ? 'Now' : (n.last_seen ? LQ.fmtRelTime(n.last_seen) : '-')}</td>
+                    </tr>`;
+                }).join('') : '<tr><td colspan="7" class="muted">No Tailscale mesh peers found.</td></tr>'}
+              </tbody>
+            </table>
+          </div>
+        </div>`;
+    }
+
+    if (uptimeTab === 'dns') {
+      document.getElementById('dnsb-run-btn').onclick = async (e) => {
+        e.target.disabled = true;
+        e.target.textContent = 'Benchmarking...';
+        await LQ.api('POST', '/api/monitor/dns-benchmark/run', {});
+        v.uptime(el);
+      };
+    }
+
+    if (uptimeTab === 'tailscale') {
+      renderTailscaleMesh(tailscaleData);
+    }
 
     const startLive = () => {
       stopUptimeLive();
+      if (uptimeTab === 'tailscale') {
+        uptimeTickTimer = setInterval(async () => {
+          if (LQ.state.route !== 'uptime' || uptimeTab !== 'tailscale' || !document.getElementById('tailscale-live-root')) {
+            stopUptimeLive();
+            return;
+          }
+          if (!liveEnabled) return;
+          try {
+            const latest = await LQ.api('GET', '/api/lan/tailscale');
+            renderTailscaleMesh(latest);
+            const updEl = document.getElementById('up-last-upd');
+            if (updEl) updEl.textContent = `Updated ${new Date().toLocaleTimeString()}`;
+          } catch { /* ignore */ }
+        }, 5000);
+        return;
+      }
+      if (uptimeTab === 'host') {
+        try {
+          hostStream = new EventSource('/api/monitor/host/stream');
+          hostStream.addEventListener('host', (evt) => {
+            if (LQ.state.route !== 'uptime' || uptimeTab !== 'host' || !document.getElementById('host-live-root')) {
+              stopUptimeLive();
+              return;
+            }
+            if (!liveEnabled) return;
+            try {
+              const payload = JSON.parse(evt.data);
+              renderHostMonitor(payload);
+              const updEl = document.getElementById('up-last-upd');
+              if (updEl) updEl.textContent = `Updated ${new Date().toLocaleTimeString()}`;
+            } catch { /* ignore */ }
+          });
+        } catch { /* ignore */ }
+        return;
+      }
+      if (uptimeTab !== 'targets') return;
       try {
         uptimeStream = new EventSource('/api/uptime/stream?hours=24');
         uptimeStream.addEventListener('uptime', (evt) => {
-          if (LQ.state.route !== 'uptime' || !document.getElementById('up-targets-grid')) {
+          if (LQ.state.route !== 'uptime' || uptimeTab !== 'targets' || !document.getElementById('up-targets-grid')) {
             stopUptimeLive();
             return;
           }
@@ -353,7 +887,7 @@
       } catch { /* ignore */ }
 
       uptimeTickTimer = setInterval(() => {
-        if (LQ.state.route !== 'uptime' || !document.getElementById('up-targets-grid')) {
+        if (LQ.state.route !== 'uptime' || uptimeTab !== 'targets' || !document.getElementById('up-targets-grid')) {
           stopUptimeLive();
           return;
         }
@@ -386,32 +920,20 @@
       e.target.disabled = true;
       e.target.textContent = 'Probing...';
       try {
-        await LQ.api('POST', '/api/uptime/probe', {});
-        const res = await LQ.api('GET', '/api/uptime?hours=24');
-        renderTargetsGrid(res.targets || []);
-        const updEl = document.getElementById('up-last-upd');
-        if (updEl) updEl.textContent = `Updated ${new Date().toLocaleTimeString()}`;
-        LQ.toast('Latency probe complete', 'success');
+        if (uptimeTab === 'targets') {
+          await LQ.api('POST', '/api/uptime/probe', {});
+          const res = await LQ.api('GET', '/api/uptime?hours=24');
+          renderTargetsGrid(res.targets || []);
+          const updEl = document.getElementById('up-last-upd');
+          if (updEl) updEl.textContent = `Updated ${new Date().toLocaleTimeString()}`;
+          LQ.toast('Latency probe complete', 'success');
+        } else {
+          await v.uptime(el);
+        }
       } finally {
         e.target.disabled = false;
-        e.target.textContent = 'Probe All Now';
+        e.target.textContent = 'Refresh / Probe Now';
       }
-    };
-
-    document.getElementById('up-add-form').onsubmit = async (e) => {
-      e.preventDefault();
-      try {
-        await LQ.api('POST', '/api/uptime/targets', {
-          name: document.getElementById('up-name').value.trim(),
-          host: document.getElementById('up-host').value.trim(),
-          kind: document.getElementById('up-kind').value
-        });
-        document.getElementById('up-name').value = '';
-        document.getElementById('up-host').value = '';
-        const res = await LQ.api('GET', '/api/uptime?hours=24');
-        renderTargetsGrid(res.targets || []);
-        LQ.toast('Target added and probed', 'success');
-      } catch (err) { LQ.toast(err.message, 'error'); }
     };
 
     startLive();

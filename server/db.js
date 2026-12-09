@@ -545,6 +545,19 @@ function initDb(opts = {}) {
       last_read_id INTEGER NOT NULL DEFAULT 0,
       updated_at INTEGER NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS wan_incidents (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      started_at INTEGER NOT NULL,
+      ended_at INTEGER DEFAULT NULL,
+      duration_sec INTEGER DEFAULT NULL,
+      target_host TEXT NOT NULL,
+      kind TEXT NOT NULL DEFAULT 'outage',
+      summary TEXT NOT NULL,
+      traceroute TEXT DEFAULT '',
+      public_ip TEXT DEFAULT ''
+    );
+    CREATE INDEX IF NOT EXISTS idx_wan_inc_started ON wan_incidents(started_at DESC, id DESC);
   `);
 
   // Safe schema migration for mdns_services_json and TOTP 2FA columns
@@ -564,6 +577,12 @@ function initDb(opts = {}) {
   } catch { /* exists */ }
   try {
     db.exec(`ALTER TABLE users ADD COLUMN totp_secret TEXT NOT NULL DEFAULT '';`);
+  } catch { /* exists */ }
+  try {
+    db.exec(`ALTER TABLE uptime_targets ADD COLUMN probe_type TEXT NOT NULL DEFAULT 'ping';`);
+  } catch { /* exists */ }
+  try {
+    db.exec(`ALTER TABLE uptime_targets ADD COLUMN port INTEGER DEFAULT NULL;`);
   } catch { /* exists */ }
 
   // Seed protected Default group id=0
@@ -2154,6 +2173,8 @@ function upsertSafeSearchRule({ group_id = 0, google = false, bing = false, duck
 function listUptimeTargets() {
   return getDb().prepare(`SELECT * FROM uptime_targets ORDER BY kind DESC, id ASC`).all().map((r) => ({
     ...r,
+    probe_type: r.probe_type === 'tcp' ? 'tcp' : 'ping',
+    port: r.port !== null && r.port !== undefined ? Number(r.port) : null,
     enabled: Boolean(r.enabled),
     last_alive: r.last_alive === null ? null : Boolean(r.last_alive)
   }));
@@ -2162,17 +2183,32 @@ function listUptimeTargets() {
 function getUptimeTargetById(id) {
   const r = getDb().prepare(`SELECT * FROM uptime_targets WHERE id = ?`).get(Number(id));
   if (!r) return null;
-  return { ...r, enabled: Boolean(r.enabled), last_alive: r.last_alive === null ? null : Boolean(r.last_alive) };
+  return {
+    ...r,
+    probe_type: r.probe_type === 'tcp' ? 'tcp' : 'ping',
+    port: r.port !== null && r.port !== undefined ? Number(r.port) : null,
+    enabled: Boolean(r.enabled),
+    last_alive: r.last_alive === null ? null : Boolean(r.last_alive)
+  };
 }
 
-function createUptimeTarget({ name, host, kind = 'lan', enabled = true }) {
+function createUptimeTarget({ name, host, kind = 'lan', probe_type = 'ping', port = null, enabled = true }) {
   const cleanHost = String(host || '').trim();
   if (!cleanHost) throw new Error('Target host/IP is required');
   if (!/^[a-zA-Z0-9.:_-]+$/.test(cleanHost)) throw new Error('Invalid target host/IP');
   const cleanName = String(name || cleanHost).trim();
   const cleanKind = kind === 'wan' ? 'wan' : 'lan';
-  const res = getDb().prepare(`INSERT INTO uptime_targets (name, host, kind, enabled) VALUES (?, ?, ?, ?)`)
-    .run(cleanName, cleanHost, cleanKind, boolInt(enabled));
+  const cleanProbe = probe_type === 'tcp' ? 'tcp' : 'ping';
+  let cleanPort = null;
+  if (cleanProbe === 'tcp') {
+    const pNum = Number(port);
+    if (!Number.isInteger(pNum) || pNum < 1 || pNum > 65535) {
+      throw new Error('Valid TCP port (1-65535) is required for TCP service monitoring');
+    }
+    cleanPort = pNum;
+  }
+  const res = getDb().prepare(`INSERT INTO uptime_targets (name, host, kind, probe_type, port, enabled) VALUES (?, ?, ?, ?, ?, ?)`)
+    .run(cleanName, cleanHost, cleanKind, cleanProbe, cleanPort, boolInt(enabled));
   return getUptimeTargetById(Number(res.lastInsertRowid));
 }
 
@@ -2505,6 +2541,9 @@ const DEFAULT_NOTIF_PREFS = {
   ssl_alert: true,
   threat_domain: true,
   remote_login: true,
+  container_alert: true,
+  wan_incident: true,
+  host_alert: true,
   web_toast: true,
   push_enabled: true
 };
@@ -2518,6 +2557,9 @@ const NOTIF_CATALOG = [
   { key: 'ssl_alert', label: 'HTTP / SSL Certificate Alerts', desc: 'Alert when a monitored website goes down or its SSL cert nears expiry' },
   { key: 'threat_domain', label: 'Suspicious / Threat Domain', desc: 'Alert when a high-entropy DGA or suspicious domain is queried' },
   { key: 'remote_login', label: 'Remote Login & App Access', desc: 'Alert when a user logs in via Web UI or Android App' },
+  { key: 'container_alert', label: 'Docker Container Health Alerts', desc: 'Alert when a Docker container stops, crashes, or becomes unhealthy' },
+  { key: 'wan_incident', label: 'WAN Outage & IP Change Alerts', desc: 'Alert when internet drops, recovers, or your public WAN IP changes' },
+  { key: 'host_alert', label: 'Server Low Disk & High Temp Alerts', desc: 'Alert when server disk usage exceeds 85% or CPU temp exceeds 85°C' },
   { key: 'web_toast', label: 'Web UI Live Popups', desc: 'Show instant toast notifications in the Web interface' },
   { key: 'push_enabled', label: 'Push to Android App', desc: 'Push live notifications to your LQUID8 Network Client Android app' }
 ];
@@ -2610,6 +2652,51 @@ function markNotificationsRead(userId, lastReadId = null) {
     ON CONFLICT(user_id) DO UPDATE SET last_read_id = excluded.last_read_id, updated_at = excluded.updated_at
   `).run(uid, JSON.stringify(cur.prefs), nextRead, Date.now());
   return nextRead;
+}
+
+/* ===========================
+ * WAN Outage & ISP Incident Timeline
+ * =========================== */
+
+function openWanIncident({ target_host = '1.1.1.1', kind = 'outage', summary = '', traceroute = '', public_ip = '', started_at = Date.now(), ended_at = null }) {
+  const durationSec = ended_at ? Math.max(0, Math.round((Number(ended_at) - Number(started_at)) / 1000)) : null;
+  const res = getDb().prepare(`
+    INSERT INTO wan_incidents (started_at, ended_at, duration_sec, target_host, kind, summary, traceroute, public_ip)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    Number(started_at) || Date.now(),
+    nullable(ended_at),
+    nullable(durationSec),
+    String(target_host || '1.1.1.1'),
+    String(kind || 'outage'),
+    String(summary || ''),
+    String(traceroute || ''),
+    String(public_ip || '')
+  );
+  return getDb().prepare(`SELECT * FROM wan_incidents WHERE id = ?`).get(Number(res.lastInsertRowid));
+}
+
+function getOpenWanOutage() {
+  return getDb().prepare(`SELECT * FROM wan_incidents WHERE kind = 'outage' AND ended_at IS NULL ORDER BY id DESC LIMIT 1`).get() || null;
+}
+
+function closeWanIncident(id, ended_at = Date.now(), summaryPatch = null) {
+  const row = getDb().prepare(`SELECT * FROM wan_incidents WHERE id = ?`).get(Number(id));
+  if (!row) return null;
+  const end = Number(ended_at) || Date.now();
+  const durationSec = Math.max(1, Math.round((end - Number(row.started_at)) / 1000));
+  getDb().prepare(`UPDATE wan_incidents SET ended_at = ?, duration_sec = ?, summary = ? WHERE id = ?`)
+    .run(end, durationSec, summaryPatch !== null ? String(summaryPatch) : row.summary, row.id);
+  return getDb().prepare(`SELECT * FROM wan_incidents WHERE id = ?`).get(row.id);
+}
+
+function listWanIncidents(limit = 100) {
+  const lim = Math.min(Math.max(Number(limit) || 100, 1), 500);
+  return getDb().prepare(`SELECT * FROM wan_incidents ORDER BY started_at DESC, id DESC LIMIT ?`).all(lim);
+}
+
+function clearWanIncidents() {
+  getDb().prepare(`DELETE FROM wan_incidents`).run();
 }
 
 module.exports = {
@@ -2751,5 +2838,10 @@ module.exports = {
   listNotifications,
   getUserNotificationPrefs,
   saveUserNotificationPrefs,
-  markNotificationsRead
+  markNotificationsRead,
+  openWanIncident,
+  getOpenWanOutage,
+  closeWanIncident,
+  listWanIncidents,
+  clearWanIncidents
 };
